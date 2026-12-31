@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MIT
+#![dialect(Rust)]
+use std::io::{self, Read, Write};
+
+fn emit(out: &mut Vec<u8>, word: u32) {
+    out.extend_from_slice(&word.to_le_bytes());
+}
+
+// Little-endian u32 stream. Each record starts with mode and two word
+// counts. Buffer output so a bad record cannot return a partial batch.
+fn evaluate(data: &[u32], out: &mut Vec<u8>) -> bool {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        if data.len() - pos < 3 { return false; }
+        let op = data[pos];
+        let n = data[pos + 1] as usize;
+        let m = data[pos + 2] as usize;
+        pos += 3;
+        if n + m > data.len() - pos { return false; }
+        let a = &data[pos..pos + n];
+        let b = &data[pos + n..pos + n + m];
+        pos += n + m;
+        if op == 12 {
+            if !scores::run(op, a, b, out) { return false; }
+        } else { return false; }
+    }
+    true
+}
+
+fn main() {
+    let mut bytes = Vec::new();
+    io::stdin().take(16777217u64).read_to_end(&mut bytes).unwrap();
+    if bytes.len() > 16777216 || bytes.len() % 4 != 0 { std::process::exit(2); }
+    let mut data = Vec::with_capacity(bytes.len() / 4);
+    for x in bytes.chunks_exact(4) {
+        data.push(u32::from_le_bytes([x[0], x[1], x[2], x[3]]));
+    }
+    let mut out = Vec::new();
+    if !evaluate(&data, &mut out) { std::process::exit(2); }
+    io::stdout().write_all(&out).unwrap();
+}
+
+mod scores {
+    mod costs {
+        #![dialect(Rattle)]
+
+        #[total]
+        pub fn run_increment(length: u32) -> u32
+            ensures { length < 5 → result ≡ 0 }
+            ensures { length ≡ 5 → result ≡ 3 }
+            ensures { 5 < length → result ≡ 1 }
+        {
+            if length < 5 { 0 } else if length == 5 { 3 } else { 1 }
+        }
+    }
+
+    // Scan one row or column. The low 11 bits remember finder-like patterns,
+    // including overlapping occurrences. A long run costs 3 at length 5, then
+    // 1 more per module. The two rules are independent.
+    fn line(grid: &[u8], start: usize, stride: usize, n: usize) -> u32 {
+        let mut total = 0;
+        let mut run = 0;
+        let mut window = 0u32;
+        for i in 0..n {
+            let bit = grid[start + i * stride] as u32;
+            run = if (window & 1) == bit { run + 1 } else { 1 };
+            total += costs::run_increment(run);
+            window = ((window << 1) | bit) & 2047;
+            if i >= 10 && (window == 0b10111010000 || window == 0b00001011101) {
+                total += 40;
+            }
+        }
+        total
+    }
+
+    fn penalty(grid: &[u8], n: usize) -> u32 {
+        let mut total = 0;
+        let mut dark = 0usize;
+        for row in 0..n {
+            total += line(grid, row * n, 1, n) + line(grid, row, n, n);
+            for col in 0..n {
+                let i = row * n + col;
+                dark += grid[i] as usize;
+                if row > 0 && col > 0 && grid[i] == grid[i - 1]
+                    && grid[i] == grid[i - n] && grid[i] == grid[i - n - 1] {
+                    total += 3;
+                }
+            }
+        }
+        // Ten points for each complete five percentage points away from 50%.
+        let cells = n * n;
+        let difference = (2 * dark).max(cells) - (2 * dark).min(cells);
+        total + 10 * ((10 * difference) / cells) as u32
+    }
+
+    pub fn run(op: u32, a: &[u32], b: &[u32], out: &mut Vec<u8>) -> bool {
+        if op != 12 || a.len() != 1 || a[0] == 0 || a[0] > 177 { return false; }
+        let n = a[0] as usize;
+        if b.len() != (n * n + 3) / 4 { return false; }
+        let mut grid = Vec::with_capacity(b.len() * 4);
+        for &word in b {
+            if word & 0xfefefefe != 0 { return false; }
+            grid.extend_from_slice(&word.to_le_bytes());
+        }
+        for i in n * n..grid.len() { if grid[i] != 0 { return false; } }
+        super::emit(out, penalty(&grid, n));
+        true
+    }
+}
+
